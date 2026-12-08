@@ -90,10 +90,13 @@ def version_key(version):
     return key
 
 
-def choose_target(entries, no_beta):
+def choose_target(entries, no_beta, version_regex=None):
     candidates = entries
     if no_beta:
         candidates = [e for e in candidates if "beta" not in e[0].lower()]
+    if version_regex:
+        pattern = re.compile(version_regex)
+        candidates = [e for e in candidates if pattern.search(e[0])]
     if not candidates:
         return None
     best_count = max(count for _, count in candidates)
@@ -101,7 +104,14 @@ def choose_target(entries, no_beta):
     return max(best, key=version_key)
 
 
-def resolve_target(cli_jar, patches_mpp, package, include_experimental, no_beta):
+def resolve_target(
+    cli_jar,
+    patches_mpp,
+    package,
+    include_experimental,
+    no_beta,
+    version_regex=None,
+):
     proc = _run_list_versions(cli_jar, patches_mpp, package, include_experimental)
     if proc.returncode != 0 and include_experimental:
         # Older CLI releases may not know about -x; retry without experimental
@@ -117,10 +127,11 @@ def resolve_target(cli_jar, patches_mpp, package, include_experimental, no_beta)
         )
 
     entries = parse_versions(proc.stdout, package)
-    target = choose_target(entries, no_beta)
+    target = choose_target(entries, no_beta, version_regex)
     if target is None:
+        suffix = f" matching {version_regex!r}" if version_regex else ""
         raise RuntimeError(
-            f"No compatible versions found for {package} in {patches_mpp}"
+            f"No compatible versions found for {package} in {patches_mpp}{suffix}"
         )
     return target, entries
 
@@ -140,6 +151,15 @@ def main():
         action="store_true",
         help="Exclude beta versions from results",
     )
+    parser.add_argument(
+        "--version-regex",
+        default="",
+        help=(
+            "Only consider versions whose name matches this regex. Needed for X "
+            "because the piko bundle still ships the legacy patches for the old "
+            "12.19.x line, which report more patches and would otherwise win."
+        ),
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -150,6 +170,7 @@ def main():
             args.package,
             args.experimental,
             args.no_beta,
+            args.version_regex,
         )
     except Exception as exc:  # noqa: BLE001 - the build script logs the message
         print(str(exc), file=sys.stderr)

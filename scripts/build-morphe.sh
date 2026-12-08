@@ -71,9 +71,21 @@ find_target_version() {
   local package_name="$1"
   local patches_mpp="${2:-tools/patches.mpp}"
   local extra_flags="${3:-}"
+  local version_regex="${4:-}"
   log "Finding target version for ${package_name} from ${patches_mpp} (including experimental)." >&2
+  # extra_flags stays unquoted: callers pass a flag string such as "--no-beta".
+  # Anything needing word-safe quoting (a regex) goes through the fourth
+  # argument instead.
+  local -a find_args=(
+    python scripts/find_target_version.py
+    --package "$package_name"
+    --patches-mpp "$patches_mpp"
+    --experimental
+  )
+  [[ -n "$extra_flags" ]] && find_args+=($extra_flags)
+  [[ -n "$version_regex" ]] && find_args+=(--version-regex "$version_regex")
   local result
-  result="$(python scripts/find_target_version.py --package "$package_name" --patches-mpp "$patches_mpp" --experimental $extra_flags)" || {
+  result="$("${find_args[@]}")" || {
     log "WARNING: Could not find target version for ${package_name}" >&2
     return 1
   }
@@ -160,6 +172,21 @@ patch_app() {
   local extra_args=("${@:6}")
   local log_file="build/${app_id}-morphe-patch.log"
 
+  # piko's bundle still ships the legacy patches for the old app line.  With
+  # --force those run against an incompatible APK instead of being skipped by
+  # the compatibility check, so callers can opt out with a --no-force marker;
+  # it is stripped from the CLI arguments here.
+  local -a force_args=(--force)
+  local -a cli_extra_args=()
+  local extra_arg
+  for extra_arg in "${extra_args[@]}"; do
+    if [[ "$extra_arg" == "--no-force" ]]; then
+      force_args=()
+    else
+      cli_extra_args+=("$extra_arg")
+    fi
+  done
+
   local patches_args=""
   if [[ "$disable_default" != "no-morphe" ]]; then
     patches_args="--patches tools/patches.mpp"
@@ -172,11 +199,11 @@ patch_app() {
     $patches_args \
     "${KEYSTORE_ARGS[@]}" \
     --temporary-files-path "build/${app_id}-morphe-tmp" \
-    --force \
+    "${force_args[@]}" \
     --continue-on-error \
     --result-file "build/${app_id}-result.json" \
     --out "$output" \
-    "${extra_args[@]}" \
+    "${cli_extra_args[@]}" \
     "$input" | tee "$log_file"
   local patch_status="${PIPESTATUS[0]}"
   set -e
@@ -188,9 +215,9 @@ patch_app() {
         $patches_args \
         "${KEYSTORE_ARGS[@]}" \
         --temporary-files-path "build/${app_id}-morphe-tmp" \
-        --force \
+        "${force_args[@]}" \
         --continue-on-error \
-        "${extra_args[@]}" \
+        "${cli_extra_args[@]}" \
         "$input" | tee -a "$log_file"
       local generated
       generated="$(find . -type f -name '*.apk' -newer "$input" | sort | tail -n 1)"
@@ -209,7 +236,11 @@ patch_app() {
 # renamed upstream patch would otherwise be a no-op instead of an error.
 YOUTUBE_PATCH_ARGS=(-d "Change header" -d "Custom branding" -d "GmsCore support")
 REDDIT_PATCH_ARGS=()
-TWITTER_PATCH_ARGS=(-d "Change app icon")
+# X keeps piko's own defaults: every NewX patch is enabled except the five that
+# ship disabled upstream (Restore Twitter branding, Browse tweet object, Clone,
+# Server error logging, Hide post dividers).  "Change app icon" only exists in
+# the legacy twitter patch set, so passing it would fail validation.
+TWITTER_PATCH_ARGS=()
 
 log "Resolving latest Morphe CLI release, including prereleases when newer."
 if ! download_github_asset "MorpheApp/morphe-cli" "latest-any" '.*\.jar$' tools/morphe-cli.jar build/morphe-cli.json; then
@@ -332,12 +363,23 @@ else
 fi
 
 TWITTER_OK=false
-TWITTER_TARGET="$(find_target_version "${TWITTER_PACKAGE_NAME:-com.twitter.android}" tools/piko-patches.mpp "--no-beta" || true)"
+# NewX only supports the new prod-suffixed X line (12.45+).  The same bundle also
+# carries the legacy twitter patches for 12.19.x, which report more patches, so
+# the version regex is what keeps the selection on NewX.
+TWITTER_TARGET="$(find_target_version "${TWITTER_PACKAGE_NAME:-com.twitter.android}" tools/piko-patches.mpp "--no-beta" '^[0-9]+\.[0-9]+\.[0-9]+-prod\.' || true)"
+TWITTER_CONTAINER=""
+# NewX patches the APKM/XAPK bundle directly and merges the splits itself, so
+# the arm64 filter is delegated to the patcher instead of APKEditor.
+TWITTER_STRIP_ARGS=()
+if java -cp "tools/morphe-cli.jar:tools/APKEditor.jar" app.morphe.MorpheLauncherKt patch --help 2>&1 | grep -q -- '--striplibs'; then
+  TWITTER_STRIP_ARGS=(--striplibs arm64-v8a)
+fi
 if [[ -z "$TWITTER_TARGET" ]]; then
-  log "ERROR: No compatible X version in the piko bundle; skipping X build."
+  log "ERROR: No compatible NewX version in the piko bundle; skipping X build."
 elif download_app_package "twitter" "${TWITTER_PACKAGE_NAME:-com.twitter.android}" "${TWITTER_URL:-}" "${APKCOMBO_TWITTER_APP:-twitter}" "${APKCOMBO_TWITTER_BETA:-true}" downloads/twitter-play build/twitter.json "$TWITTER_TARGET" && \
-   merge_arm64_package "twitter" downloads/twitter-play build/twitter-arm64-merged.apk && \
-   patch_app "twitter" build/twitter-arm64-merged.apk "dist/twitter.apk" "tools/piko-patches.mpp" "no-morphe" "${TWITTER_PATCH_ARGS[@]}" && \
+   TWITTER_CONTAINER="$(find downloads/twitter-play -maxdepth 1 -type f \( -name '*.apkm' -o -name '*.apks' -o -name '*.xapk' -o -name '*.apk' \) -print -quit)" && \
+   [[ -n "$TWITTER_CONTAINER" ]] && \
+   patch_app "twitter" "$TWITTER_CONTAINER" "dist/twitter.apk" "tools/piko-patches.mpp" "no-morphe" --no-force "${TWITTER_STRIP_ARGS[@]}" "${TWITTER_PATCH_ARGS[@]}" && \
    python scripts/patch_result.py --result build/twitter-result.json \
      --expected-version "$TWITTER_TARGET" --app X \
      --status-out build/twitter-patch-status.md; then
@@ -378,7 +420,10 @@ CLI_VER="$(get_json_field  build/morphe-cli.json      tag_name)"
 
 [ "$YOUTUBE_OK" = true ] && YT_VER="$(get_json_field build/youtube.json version)"
 [ "$REDDIT_OK"  = true ] && RD_VER="$(get_json_field build/reddit.json  version)"
-[ "$TWITTER_OK" = true ] && TW_VER="$(get_json_field build/twitter.json version)"
+# Prefer the piko target: patch_result.py already proved it equals the version
+# name baked into the patched APK, while the download metadata may have fallen
+# back to a base version.
+[ "$TWITTER_OK" = true ] && TW_VER="${TWITTER_TARGET:-$(get_json_field build/twitter.json version)}"
 
 VERSION_SUMMARY_ARGS="--patches build/morphe-patches.json --piko-patches build/piko-patches.json"
 [ "$YOUTUBE_OK" = true ] && VERSION_SUMMARY_ARGS+=" --youtube build/youtube.json"
@@ -443,7 +488,7 @@ RELEASE_NAME="Morphe Builds - $NOW"
 
   echo "### X"
   if [ "$TWITTER_OK" = true ]; then
-    echo "- arm64-v8a: \`${TW_VER}\`"
+    echo "- arm64-v8a: \`${TW_VER}\` (NewX)"
     if [ -f build/twitter-patch-status.md ]; then
       cat build/twitter-patch-status.md
     fi

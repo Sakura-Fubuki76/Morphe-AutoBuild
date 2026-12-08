@@ -40,7 +40,12 @@ DOWNLOAD_URL_RE = re.compile(
     r"\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&/=]*))",
     re.DOTALL,
 )
-VERSION_RE = re.compile(r"(\d{1,6}\.\d{1,3}\.\d{1,3})")
+# Full version token including its suffix: X moved to prod-suffixed versions
+# (12.45.1-prod.01), so the bare numeric triple no longer identifies a build.
+VERSION_RE = re.compile(r"(\d{1,6}\.\d{1,3}\.\d{1,3}(?:-[A-Za-z0-9._]+)?)")
+# Numeric prefix, used to fall back to a base version when the exact string is
+# absent from the APKPure index.
+BASE_VERSION_RE = re.compile(r"(\d{1,6}\.\d{1,3}\.\d{1,3})")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -329,7 +334,7 @@ def fetch_from_apkpure(session, package, target_version=None):
                         return dl_url, ver, file_type
 
         # Try fallback: strip non-numeric suffixes (e.g. 11.91.0-release-ripped.0 → 11.91.0)
-        base_match = VERSION_RE.search(target_version)
+        base_match = BASE_VERSION_RE.search(target_version)
         if base_match:
             base_ver = base_match.group(1)
             if base_ver != target_version:
