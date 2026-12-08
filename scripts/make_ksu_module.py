@@ -49,6 +49,19 @@ elif [ "$ARCH" = "x86" ]; then
 elif [ "$ARCH" = "x64" ]; then
 	ARCH_LIB=x86_64
 else abort "错误: 不支持的架构: ${ARCH}"; fi
+STOCK_DIR="$MODPATH/stock"
+if [ ! -f "$STOCK_DIR/list.txt" ]; then
+	abort "错误: 模块中未找到官方 APK 清单"
+fi
+if [ ! -s "$STOCK_DIR/list.txt" ]; then
+	abort "错误: 模块中未找到官方 APK"
+fi
+if [ -f "$STOCK_DIR/base.apk" ]; then
+	STOCK_BASE=base.apk
+else
+	STOCK_BASE=$(grep -m1 . "$STOCK_DIR/list.txt")
+fi
+
 
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0777
 
@@ -84,7 +97,7 @@ if BASEPATH=$(pmex path "$PKG_NAME"); then
 	if [ "${BASEPATH:1:4}" != data ]; then
 		ui_print "* $PKG_NAME 是系统应用"
 		IS_SYS=true
-	elif [ ! -f "$MODPATH/$PKG_NAME.apk" ]; then
+	elif [ ! -f "$STOCK_DIR/$STOCK_BASE" ]; then
 		ui_print "* 模块中未找到官方 $PKG_NAME APK"
 		VERSION=$(dumpsys package "$PKG_NAME" 2>&1 | grep -m1 versionName) VERSION="${VERSION#*=}"
 		if [ "$VERSION" = "$PKG_VER" ] || [ -z "$VERSION" ]; then
@@ -93,14 +106,14 @@ if BASEPATH=$(pmex path "$PKG_NAME"); then
 		else
 			abort "错误: 版本不匹配。已安装: $VERSION，模块: $PKG_VER"
 		fi
-	elif "${MODPATH:?}/bin/$ARCH/cmpr" "$BASEPATH/base.apk" "$MODPATH/$PKG_NAME.apk"; then
+	elif "${MODPATH:?}/bin/$ARCH/cmpr" "$BASEPATH/base.apk" "$STOCK_DIR/$STOCK_BASE"; then
 		ui_print "* $PKG_NAME 已是最新版本"
 		INS=false
 	fi
 fi
 
 install() {
-	if [ ! -f "$MODPATH/$PKG_NAME.apk" ]; then
+	if [ ! -f "$STOCK_DIR/$STOCK_BASE" ]; then
 		abort "错误: 模块中未找到官方 $PKG_NAME APK"
 	fi
 	ui_print "* 正在安装 $PKG_NAME ($PKG_VER)"
@@ -109,7 +122,12 @@ install() {
 	VERIF2=$(settings get global package_verifier_enable)
 	settings put global verifier_verify_adb_installs 0
 	settings put global package_verifier_enable 0
-	SZ=$(stat -c "%s" "$MODPATH/$PKG_NAME.apk")
+	SZ=0
+	while IFS= read -r STOCK_APK; do
+		[ -z "$STOCK_APK" ] && continue
+		STOCK_SZ=$(stat -c "%s" "$STOCK_DIR/$STOCK_APK")
+		SZ=$((SZ + STOCK_SZ))
+	done < "$STOCK_DIR/list.txt"
 	for IT in 1 2; do
 		if ! SES=$(pmex install-create --user 0 -i com.android.vending -r -d -S "$SZ"); then
 			ui_print "错误: 无法创建安装会话"
@@ -117,15 +135,19 @@ install() {
 			break
 		fi
 		SES=${SES#*[} SES=${SES%]*}
-		set_perm "$MODPATH/$PKG_NAME.apk" 1000 1000 644 u:object_r:apk_data_file:s0
-		if ! op=$(pmex install-write -S "$SZ" "$SES" "$PKG_NAME.apk" "$MODPATH/$PKG_NAME.apk"); then
-			ui_print "错误: 无法写入 APK"
-			install_err="$op"
-			break
-		fi
+		while IFS= read -r STOCK_APK; do
+			[ -z "$STOCK_APK" ] && continue
+			STOCK_SZ=$(stat -c "%s" "$STOCK_DIR/$STOCK_APK")
+			set_perm "$STOCK_DIR/$STOCK_APK" 1000 1000 644 u:object_r:apk_data_file:s0
+			if ! op=$(pmex install-write -S "$STOCK_SZ" "$SES" "$STOCK_APK" "$STOCK_DIR/$STOCK_APK"); then
+				ui_print "错误: 无法写入 APK"
+				install_err="$op"
+				break 2
+			fi
+		done < "$STOCK_DIR/list.txt"
 		if ! op=$(pmex install-commit "$SES"); then
 			ui_print "$op"
-			if echo "$op" | grep -q -e INSTALL_FAILED_VERSION_DOWNGRADE -e INSTALL_FAILED_UPDATE_INCOMPATIBLE; then
+			if echo "$op" | grep -q -e INSTALL_FAILED_VERSION_DOWNGRADE -e INSTALL_FAILED_UPDATE_INCOMPATIBLE -e INSTALL_FAILED_MISSING_SPLIT -e INSTALL_FAILED_INVALID_APK; then
 				ui_print "* 处理安装冲突"
 				pmex uninstall-system-updates "$PKG_NAME"
 				if BASEPATH=$(pmex path "$PKG_NAME"); then
@@ -183,7 +205,15 @@ BASEPATHLIB=${BASEPATH}/lib/${ARCH}
 if [ $INS = true ] || [ -z "$(ls -A1 "$BASEPATHLIB" 2>/dev/null)" ]; then
 	ui_print "* 正在提取原生库"
 	if [ ! -d "$BASEPATHLIB" ]; then mkdir -p "$BASEPATHLIB"; else rm -f "$BASEPATHLIB"/* >/dev/null 2>&1 || :; fi
-	if ! op=$(unzip -o -j "$MODPATH/$PKG_NAME.apk" "lib/${ARCH_LIB}/*" -d "$BASEPATHLIB" 2>&1); then
+	LIB_SRC="$STOCK_DIR/$STOCK_BASE"
+	while IFS= read -r STOCK_APK; do
+		[ -z "$STOCK_APK" ] && continue
+		if unzip -l "$STOCK_DIR/$STOCK_APK" "lib/${ARCH_LIB}/*" 2>/dev/null | grep -q "lib/${ARCH_LIB}/"; then
+			LIB_SRC="$STOCK_DIR/$STOCK_APK"
+			break
+		fi
+	done < "$STOCK_DIR/list.txt"
+	if ! op=$(unzip -o -j "$LIB_SRC" "lib/${ARCH_LIB}/*" -d "$BASEPATHLIB" 2>&1); then
 		ui_print "错误: 提取原生库失败"
 		abort "$op"
 	fi
@@ -224,7 +254,7 @@ if [ "$KSU" ]; then
 	fi
 fi
 
-rm -rf "${MODPATH:?}/bin" "$MODPATH/$PKG_NAME.apk"
+rm -rf "${MODPATH:?}/bin" "$MODPATH/stock"
 
 ui_print "* 完成。建议重启设备。"
 ui_print ""
@@ -337,7 +367,8 @@ exit 0
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--apk", required=True, help="Patched APK")
-    p.add_argument("--stock-apk", required=True, help="Stock (unpatched) merged APK")
+    p.add_argument("--stock-apk", default="", help="Stock (unpatched) merged APK")
+    p.add_argument("--stock-dir", default="", help="Directory of stock APKs (split set); takes precedence over --stock-apk")
     p.add_argument("--module-id", required=True)
     p.add_argument("--module-name", required=True)
     p.add_argument("--out-dir", required=True)
@@ -361,7 +392,22 @@ def main():
     os.makedirs(tmp, exist_ok=True)
     try:
         shutil.copy2(args.apk, os.path.join(tmp, "base.apk"))
-        shutil.copy2(args.stock_apk, os.path.join(tmp, f"{PACKAGE_NAME}.apk"))
+        stock_target = os.path.join(tmp, "stock")
+        os.makedirs(stock_target, exist_ok=True)
+        stock_names = []
+        if args.stock_dir:
+            for name in sorted(os.listdir(args.stock_dir)):
+                src = os.path.join(args.stock_dir, name)
+                if os.path.isfile(src) and name.lower().endswith(".apk"):
+                    shutil.copy2(src, os.path.join(stock_target, name))
+                    stock_names.append(name)
+        elif args.stock_apk:
+            name = f"{PACKAGE_NAME}.apk"
+            shutil.copy2(args.stock_apk, os.path.join(stock_target, name))
+            stock_names.append(name)
+        if not stock_names:
+            raise SystemExit("no stock APK available (use --stock-dir or --stock-apk)")
+        write(os.path.join(stock_target, "list.txt"), "\n".join(stock_names) + "\n")
         if args.bin_dir and os.path.isdir(args.bin_dir):
             shutil.copytree(args.bin_dir, os.path.join(tmp, "bin"))
 

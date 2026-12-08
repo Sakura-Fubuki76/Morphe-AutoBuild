@@ -330,19 +330,44 @@ fi
 
 YOUTUBE_OK=false
 YOUTUBE_TARGET="$(find_target_version "$PACKAGE_NAME" || true)"
+YOUTUBE_STOCK_DIR=""
 if [[ -z "$YOUTUBE_TARGET" ]]; then
   log "ERROR: No compatible YouTube version in the patch bundle; skipping YouTube build."
-elif download_app_package "youtube" "$PACKAGE_NAME" "${YOUTUBE_URL:-}" "${APKCOMBO_YOUTUBE_APP:-youtube}" "${APKCOMBO_YOUTUBE_BETA:-true}" downloads/youtube-play build/youtube.json "$YOUTUBE_TARGET" && \
-   merge_arm64_package "youtube" downloads/youtube-play build/youtube-arm64-merged.apk; then
-  log "Stripping native libraries from YouTube APK before patching (preserves V2/V3 signing)."
-  cp build/youtube-arm64-merged.apk build/youtube-arm64-nolibs.apk
-  zip -d build/youtube-arm64-nolibs.apk "lib/*" >/dev/null 2>&1 || true
-  if patch_app "youtube" build/youtube-arm64-nolibs.apk "build/youtube-morphe-arm64.apk" "" "" \
-       "${YOUTUBE_PATCH_ARGS[@]}" && \
-     python scripts/patch_result.py --result build/youtube-result.json \
-       --expected-version "$YOUTUBE_TARGET" --app YouTube \
-       --status-out build/youtube-patch-status.md; then
-    YOUTUBE_OK=true
+elif download_app_package "youtube" "$PACKAGE_NAME" "${YOUTUBE_URL:-}" "${APKCOMBO_YOUTUBE_APP:-youtube}" "${APKCOMBO_YOUTUBE_BETA:-true}" downloads/youtube-play build/youtube.json "$YOUTUBE_TARGET"; then
+  # APKMirror serves the arm64-v8a BUNDLE for YouTube.  The module only ships arm64
+  # libs, so the split set is used for both the patched payload and the stock APKs;
+  # a universal APK would carry ~140 MB of foreign-ABI libs nobody can load.
+  YOUTUBE_CONTAINER="$(find downloads/youtube-play -maxdepth 1 -type f \( -name '*.apkm' -o -name '*.apks' -o -name '*.xapk' \) -print -quit)"
+  rm -rf build/youtube-stock build/youtube-bundle
+  mkdir -p build/youtube-stock
+  if [[ -n "$YOUTUBE_CONTAINER" ]]; then
+    log "YouTube: arm64 bundle detected ($(basename "$YOUTUBE_CONTAINER")), extracting split set."
+    mkdir -p build/youtube-bundle
+    unzip -o "$YOUTUBE_CONTAINER" -d build/youtube-bundle >/dev/null
+    while IFS= read -r -d '' split_apk; do
+      case "$(basename "$split_apk")" in
+        split_config.armeabi*|split_config.x86*) continue ;;
+      esac
+      cp "$split_apk" build/youtube-stock/
+    done < <(find build/youtube-bundle -maxdepth 1 -name '*.apk' -print0)
+    log "Merging YouTube split set into a standalone payload APK."
+    java -jar tools/APKEditor.jar m -f -i build/youtube-stock -o build/youtube-arm64-merged.apk | tee build/youtube-apkeditor-merge.log
+  else
+    merge_arm64_package "youtube" downloads/youtube-play build/youtube-arm64-merged.apk
+    cp build/youtube-arm64-merged.apk "build/youtube-stock/${PACKAGE_NAME}.apk"
+  fi
+  if test -s build/youtube-arm64-merged.apk; then
+    log "Stripping native libraries from YouTube payload before patching (preserves V2/V3 signing)."
+    cp build/youtube-arm64-merged.apk build/youtube-arm64-nolibs.apk
+    zip -d build/youtube-arm64-nolibs.apk "lib/*" >/dev/null 2>&1 || true
+    if patch_app "youtube" build/youtube-arm64-nolibs.apk "build/youtube-morphe-arm64.apk" "" "" \
+         "${YOUTUBE_PATCH_ARGS[@]}" && \
+       python scripts/patch_result.py --result build/youtube-result.json \
+         --expected-version "$YOUTUBE_TARGET" --app YouTube \
+         --status-out build/youtube-patch-status.md; then
+      YOUTUBE_OK=true
+      YOUTUBE_STOCK_DIR=build/youtube-stock
+    fi
   fi
 fi
 [ "$YOUTUBE_OK" != true ] && log "WARNING: YouTube build failed, excluding from release"
@@ -393,7 +418,7 @@ if [ "$YOUTUBE_OK" = true ]; then
   MODULE_VERSION_CODE="$(TZ=Asia/Shanghai date +'%Y%m%d%H%M')"
   python scripts/make_ksu_module.py \
     --apk "build/youtube-morphe-arm64.apk" \
-    --stock-apk build/youtube-arm64-merged.apk \
+    --stock-dir "$YOUTUBE_STOCK_DIR" \
     --module-id "youtube_morphe" \
     --module-name "Youtube Morphe" \
     --out-dir dist \
@@ -466,7 +491,7 @@ RELEASE_NAME="Morphe Builds - $NOW"
 
   echo "### YouTube"
   if [ "$YOUTUBE_OK" = true ]; then
-    echo "- universal: \`${YT_VER}\`"
+    echo "- arm64-v8a: \`${YT_VER}\`"
     if [ -f build/youtube-patch-status.md ]; then
       cat build/youtube-patch-status.md
     fi

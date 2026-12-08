@@ -16,7 +16,9 @@ APKMIRROR_CONFIGS = {
         "package": "com.google.android.youtube",
         "org": "google-inc",
         "name": "youtube",
-        "prefer_apk": True, 
+        # Prefer the arm64-v8a BUNDLE over the universal APK: the module only
+        # ships arm64 libraries, and the bundle is ~60% smaller.
+        "prefer_arch": "arm64-v8a",
     },
     "reddit": {
         "package": "com.reddit.frontpage",
@@ -62,12 +64,32 @@ def _build_apkpure_headers(arch="arm64-v8a,armeabi-v7a,armeabi,x86,x86_64"):
     }
 
 
+# Cloudflare keeps rotating which TLS fingerprints it accepts, so probe a few
+# browser profiles and cache the first one that gets through.
+_APKMIRROR_PROFILES = ("safari184", "safari", "chrome", "chrome136", "chrome133a", "firefox133")
+_apkmirror_session_cache = None
+
+
+def _profile_passes_cloudflare(session):
+    """Return True when the session can load the APKMirror home page."""
+    try:
+        resp = session.get(APKMIRROR_BASE + "/", timeout=45)
+    except Exception as exc:
+        logging.info("APKMirror probe failed: %s", exc)
+        return False
+    if resp.status_code >= 400:
+        return False
+    return "Just a moment" not in resp.text[:1000]
+
+
 def _apkmirror_session():
-    """Create a requests session that impersonates Chrome (anti-bot)."""
+    """Create a curl_cffi session whose TLS fingerprint passes Cloudflare."""
+    global _apkmirror_session_cache
+    if _apkmirror_session_cache is not None:
+        return _apkmirror_session_cache
+
     try:
         from curl_cffi import requests as curl_requests
-        from curl_cffi.requests.impersonate import DEFAULT_CHROME
-        return curl_requests.Session(impersonate=DEFAULT_CHROME)
     except ImportError:
         logging.warning("curl_cffi not available, using plain requests (may be blocked)")
         s = requests.Session()
@@ -79,7 +101,39 @@ def _apkmirror_session():
             ),
             "Accept-Language": "en-US,en;q=0.9",
         })
+        _apkmirror_session_cache = s
         return s
+
+    last_candidate = None
+    for profile in _APKMIRROR_PROFILES:
+        try:
+            candidate = curl_requests.Session(impersonate=profile)
+        except Exception as exc:
+            logging.info("APKMirror: profile %s unavailable (%s)", profile, exc)
+            continue
+        last_candidate = candidate
+        if _profile_passes_cloudflare(candidate):
+            logging.info("APKMirror: using %s browser profile", profile)
+            _apkmirror_session_cache = candidate
+            return candidate
+        logging.info("APKMirror: profile %s blocked by Cloudflare", profile)
+
+    if last_candidate is None:
+        logging.warning("APKMirror: no curl_cffi profile could be created, using plain requests")
+        last_candidate = requests.Session()
+        last_candidate.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        _apkmirror_session_cache = last_candidate
+        return last_candidate
+
+    logging.warning("APKMirror: every browser profile was blocked, using last candidate")
+    _apkmirror_session_cache = last_candidate
+    return last_candidate
 
 
 def _check_cloudflare(resp):
@@ -242,22 +296,38 @@ def get_download_link(version, config):
 
     rows = found_soup.find_all("div", class_="table-row headerFont")
     prefer_apk = config.get("prefer_apk", False)
+    prefer_arch = config.get("prefer_arch")
 
-    variants = [] 
+    variants = []
     for row in rows:
         row_text = row.get_text()
         if re.search(r"\d+(\.\d+)+", row_text):
             sub_url = row.find("a", class_="accent_color")
             if sub_url:
+                lowered = row_text.lower()
                 is_bundle = any(
-                    kw in row_text.lower() for kw in ("bundle", "apkm", "apks")
+                    kw in lowered for kw in ("bundle", "apkm", "apks")
                 )
-                variants.append((is_bundle, APKMIRROR_BASE + sub_url["href"]))
+                variants.append((is_bundle, APKMIRROR_BASE + sub_url["href"], lowered))
 
     if not variants:
         raise RuntimeError(f"No variant found for {config['name']} {version}")
 
-    if prefer_apk:
+    download_page_url = None
+
+    # Architecture-specific bundles (e.g. the YouTube arm64-v8a split set) are
+    # preferred when the caller asks for one: they are much smaller and the
+    # module only ships arm64 native libraries anyway.
+    if prefer_arch:
+        for _is_bundle, url, row_text in variants:
+            if prefer_arch in row_text:
+                download_page_url = url
+                logging.info(f"Selected {prefer_arch} variant")
+                break
+        if download_page_url is None:
+            logging.warning(f"No {prefer_arch} variant found, falling back")
+
+    if download_page_url is None and prefer_apk:
         apk_variants = [v for v in variants if not v[0]]
         if apk_variants:
             download_page_url = apk_variants[0][1]
@@ -265,7 +335,8 @@ def get_download_link(version, config):
         else:
             download_page_url = variants[0][1]
             logging.info("No APK variant found, using fallback")
-    else:
+
+    if download_page_url is None:
         download_page_url = variants[0][1]
 
     resp = s.get(download_page_url)
