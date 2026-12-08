@@ -8,6 +8,7 @@ import shutil
 import sys
 import time
 import logging
+import zipfile
 
 import requests
 
@@ -445,6 +446,35 @@ def _guess_type_from_head(session, url):
         return "APK"
 
 
+def _sniff_file_type(path):
+    """Detect the real container type from the downloaded archive contents.
+
+    APKMirror download URLs (download.php?id=...&key=...) carry no file
+    extension and the redirect does not always expose Content-Disposition, so
+    the HTTP metadata cannot be trusted.  Every candidate format is a zip:
+    a plain APK has AndroidManifest.xml at the root, while bundles contain
+    split *.apk entries plus a manifest of their own.
+    """
+    try:
+        with zipfile.ZipFile(path) as zf:
+            lowered = {name.lower() for name in zf.namelist()}
+    except Exception as exc:
+        logging.warning(f"Could not inspect downloaded archive: {exc}")
+        return None
+
+    if "androidmanifest.xml" in lowered:
+        return "APK"
+    if "manifest.json" in lowered:
+        return "XAPK"
+    if "toc.pb" in lowered:
+        return "APKS"
+    if "info.json" in lowered or "apkm_installer.url" in lowered or "meta.sai_v2.json" in lowered:
+        return "APKM"
+    if any(name.endswith(".apk") for name in lowered):
+        return "APKM"
+    return None
+
+
 def download_file(session, download_url, output_path):
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     logging.info(f"Downloading {download_url[:120]}...")
@@ -526,6 +556,17 @@ def main():
     ext = f".{file_type.lower()}" if file_type else ".apk"
     output_path = os.path.join(args.out_dir, f"{args.app}{ext}")
     download_file(download_session, dl_url, output_path)
+
+    sniffed = _sniff_file_type(output_path)
+    if sniffed and sniffed != (file_type or "").upper():
+        corrected = os.path.join(args.out_dir, f"{args.app}.{sniffed.lower()}")
+        os.replace(output_path, corrected)
+        logging.info(
+            f"Detected {sniffed} container (reported {file_type or 'unknown'}), "
+            f"saved as {os.path.basename(corrected)}"
+        )
+        output_path = corrected
+        file_type = sniffed
 
     track = "beta" if args.include_beta else "public-stable"
     with open(args.meta, "w", encoding="utf-8") as f:
