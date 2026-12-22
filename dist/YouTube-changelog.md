@@ -1,11 +1,11 @@
 # YouTube Morphe
 
 **Patched Version:** `21.50.524`
-**Build Date:** 2026-12-22 19:53
+**Build Date:** 2026-12-23 05:26
 
 ## Components
 
 | Component | Version |
 | :--- | :--- |
-| Morphe Patches | `v2.7.0` |
+| Morphe Patches | `v2.8.0-dev.1` |
 | Morphe CLI | `v2.8.0` |
